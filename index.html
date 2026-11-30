@@ -102,6 +102,11 @@ pre.tx{white-space:pre-wrap;font:14px/1.5 Inter,system-ui,sans-serif;max-height:
 @media(max-width:560px){.addrow{grid-template-columns:1fr!important}}
 input[readonly]{opacity:.7}
 #signupForm,#loginForm{display:grid;gap:10px}
+.lvstate{margin-top:10px;padding:8px 12px;border-radius:10px;font-size:14px;font-weight:600;background:var(--bg);border:1px solid var(--line)}
+.lvstate.on{background:rgba(30,142,90,.12);border-color:var(--good);color:var(--good)}
+.lvstate.idle{color:var(--muted)}
+.lvstate.end{color:var(--mid)}
+.lvlog{font-size:14px;padding:6px 0;border-bottom:1px solid var(--line)}
 .swap{margin:14px 0 0;text-align:center}
 .pending{max-width:560px;margin:8vh auto;text-align:center;border-top:4px solid var(--acc)}
 .badge{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 6px;margin-left:6px;border-radius:10px;background:var(--acc);color:#fff;font-size:12px;font-weight:700;vertical-align:1px}
@@ -242,16 +247,21 @@ label{font-size:13px;font-weight:500;display:grid;gap:4px}
         <div class="card" id="liveSetup">
           <h2>Live Coach <span class="tag">test version</span></h2>
           <ol class="small" style="margin:0 0 12px;padding-left:18px">
-            <li>Put on your headset and open the app you call from.</li>
-            <li>Click <b>Start Live Coach</b> and allow the microphone.</li>
-            <li>In the share box choose <b>Entire screen</b>, switch on <b>Also share system audio</b>, then click <b>Share</b>. This lets the coach hear the driver.</li>
+            <li>Once at the start of your shift: put on your headset, open your dialer, and click <b>Start listening for calls</b>.</li>
+            <li>Allow the microphone. In the share box choose <b>Entire screen</b>, switch on <b>Also share system audio</b>, and click <b>Share</b>.</li>
+            <li>Keep this tab open and make calls as normal. The coach starts by itself when the driver starts talking and stops when the call goes quiet.</li>
             <li>Tell the driver early in the call that it may be recorded.</li>
           </ol>
           <div class="addrow" style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <label>Driver / carrier (optional)<input id="lvCarrier" placeholder="e.g. Mike, Turner Freight"></label>
             <label>What you know (optional)<input id="lvAbout" placeholder="e.g. reefer, 2 trucks, new MC"></label>
           </div>
-          <div class="bar" style="margin-top:12px"><button class="primary" id="lvStart">Start Live Coach</button><button id="lvStop" hidden>End call</button></div>
+          <div class="addrow" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px">
+            <label>Call has ended after<select id="lvSilence"><option value="15">15 s of silence</option><option value="25" selected>25 s of silence</option><option value="40">40 s of silence</option><option value="60">60 s of silence</option></select></label>
+            <label class="chk" style="align-self:end;min-height:44px"><input type="checkbox" id="lvAuto" checked> Save a review when each call ends</label>
+          </div>
+          <div class="bar" style="margin-top:12px"><button class="primary" id="lvStart">Start listening for calls</button><button id="lvEndNow" hidden>End this call now</button><button id="lvStop" hidden>Stop listening</button></div>
+          <div id="lvState" class="lvstate" hidden></div>
           <div class="meters2" id="lvMeters" hidden>
             <div><span class="small">You</span><div class="lvl"><i id="lvMe"></i></div></div>
             <div><span class="small">Driver</span><div class="lvl"><i id="lvDrv"></i></div></div>
@@ -271,6 +281,7 @@ label{font-size:13px;font-weight:500;display:grid;gap:4px}
       <div class="card">
         <h3>Live transcript</h3>
         <div id="lvTx" class="lvtx"><p class="small muted">The conversation will appear here, about 10 seconds behind.</p></div>
+        <div id="lvLog" class="sec" hidden><h3>Calls this session</h3><div id="lvLogList"></div></div>
         <div id="lvEnd" hidden class="sec">
           <p class="small" id="lvSummary"></p>
           <div class="bar"><button class="primary" id="lvReview">Get full review of this call</button></div>
@@ -675,21 +686,70 @@ function lvWav(chunks,rate){let n=0;for(const c of chunks)n+=c.length;const all=
   const buf=new ArrayBuffer(44+pcm.length*2),dv=new DataView(buf),w=(o,s)=>{for(let i=0;i<s.length;i++)dv.setUint8(o+i,s.charCodeAt(i))};
   w(0,'RIFF');dv.setUint32(4,36+pcm.length*2,true);w(8,'WAVE');w(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);dv.setUint32(24,16000,true);dv.setUint32(28,32000,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);w(36,'data');dv.setUint32(40,pcm.length*2,true);
   new Int16Array(buf,44).set(pcm);return {blob:new Blob([buf],{type:'audio/wav'}),rms:len?Math.sqrt(sum/len):0}}
+const LV_TH={a:0.02,c:0.012};            // loudness that counts as someone talking (agent mic / driver via laptop sound)
+const LV_PREROLL=6000;                    // keep the last 6 s before a call starts, so the first words are not lost
 function lvTap(ctx,stream,key,meter){const src=ctx.createMediaStreamSource(stream),node=ctx.createScriptProcessor(4096,1,1),mute=ctx.createGain();mute.gain.value=0;
-  node.onaudioprocess=e=>{if(!lv?.running)return;const d=e.inputBuffer.getChannelData(0);lv.buf[key].push(new Float32Array(d));let s=0;for(let i=0;i<d.length;i+=8)s+=d[i]*d[i];$(meter).style.width=Math.min(100,Math.sqrt(s/(d.length/8))*400)+'%'};
+  node.onaudioprocess=e=>{if(!lv?.running)return;const d=e.inputBuffer.getChannelData(0),now=Date.now();let s=0;for(let i=0;i<d.length;i+=8)s+=d[i]*d[i];const rms=Math.sqrt(s/(d.length/8));
+    $(meter).style.width=Math.min(100,rms*400)+'%';
+    lv.buf[key].push({t:now,d:new Float32Array(d)});
+    if(!lv.inCall){const keep=now-LV_PREROLL;while(lv.buf[key].length&&lv.buf[key][0].t<keep)lv.buf[key].shift()}
+    if(rms>LV_TH[key]){lv.lastVoice[key]=now;if(key==='c'){lv.cVoiced.push(now);lv.cVoiced=lv.cVoiced.filter(x=>now-x<3000);if(!lv.inCall&&!lv.ending&&lv.cVoiced.length>=10)lvCallStart()}}};
   src.connect(node);node.connect(mute);mute.connect(ctx.destination)}
+function lvTake(){const rate=lv.ctx.sampleRate,A=lvWav(lv.buf.a.map(x=>x.d),rate),C=lvWav(lv.buf.c.map(x=>x.d),rate);lv.buf={a:[],c:[]};return {a:A.rms>0.006?A.blob:null,c:C.rms>0.004?C.blob:null}}
+function lvState(txt,cls){const s=$('lvState');s.hidden=false;s.className='lvstate '+(cls||'');s.textContent=txt}
+function lvTick(){if(!lv?.running)return;const now=Date.now();
+  if(lv.inCall){const quiet=now-Math.max(lv.lastVoice.a,lv.lastVoice.c),limit=+$('lvSilence').value*1000,sec=Math.round((now-lv.callStart)/1000);
+    lvState(`On a call · ${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')}${quiet>8000?` · quiet for ${Math.round(quiet/1000)} s`:''}`,'on');
+    if(lv.tipAt)$('lvTipAge').textContent=`${Math.round((now-lv.tipAt)/1000)} s ago`;
+    if(now-lv.lastSend>=10000){lv.lastSend=now;const seg=lvTake();if((seg.a||seg.c)&&lv.inflight<2)lvSend(seg)}
+    if(quiet>limit)lvCallEnd('auto')}
+  else if(!lv.ending)lvState('Waiting for a call… the coach starts when the driver starts talking.','idle')}
+function lvCallStart(){
+  lv.inCall=true;lv.callStart=Date.now();lv.lastSend=Date.now();lv.lastVoice.a=lv.lastVoice.c=Date.now();
+  lv.turns=[];lv.done=new Set();lv.objections=[];lv.tipAt=null;
+  lvRenderSteps();lvRenderTx();$('lvEnd').hidden=true;$('lvTipAge').textContent='';
+  $('lvTip').textContent='Call detected. The first suggestion comes about 10 seconds after people start talking.';
+  $('lvEndNow').hidden=false;lvTick();
+}
+async function lvCallEnd(how){
+  if(!lv?.inCall)return;lv.inCall=false;lv.ending=true;$('lvEndNow').hidden=true;
+  const seg=lvTake();if(seg.a||seg.c)lvSend(seg);
+  lvState('Call ended. Finishing the transcript…','end');
+  for(let i=0;i<30&&lv.inflight>0;i++)await new Promise(r=>setTimeout(r,500));
+  const call={turns:lv.turns.slice(),done:new Set(lv.done),objections:lv.objections.slice(),started:lv.callStart,ended:Date.now()};
+  lv.last=call;
+  const mins=Math.max(1,Math.round((call.ended-call.started)/60000)),missing=LV_STEPS.map((s,i)=>i+1).filter(i=>!call.done.has(i)&&i!==8).map(i=>LV_STEPS[i-1][0]);
+  $('lvSummary').textContent=`About ${mins} min. Objections heard: ${call.objections.length?[...new Set(call.objections)].join(', '):'none'}. Steps not reached: ${missing.length?missing.join(', '):'none'}.`;
+  const full=call.turns.map(t=>`${t.who==='a'?'Agent':'Carrier'}: ${t.text}`).join('\n');
+  const entry=document.createElement('div');entry.className='lvlog';
+  const when=new Date(call.started).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+  entry.textContent=`${when} · ${mins} min · `;$('lvLog').hidden=false;$('lvLogList').prepend(entry);
+  if(full.length<80){entry.append('too short to review (no conversation heard)');$('lvEnd').hidden=true}
+  else if($('lvAuto').checked){entry.append('saving review…');$('lvEnd').hidden=true;
+    lvState('Call ended. Saving the review…','end');
+    try{const id=await lvReviewSave(full);entry.textContent=`${when} · ${mins} min · review saved `;const ob=document.createElement('button');ob.className='link';ob.textContent='Open';ob.onclick=()=>lvOpen(id);entry.append(ob)}
+    catch(e){entry.textContent=`${when} · ${mins} min · review failed: ${e.message}`;$('lvEnd').hidden=false}}
+  else{entry.append('not saved');$('lvEnd').hidden=false}
+  lv.ending=false;lv.cVoiced=[];
+  if(lv.running){$('lvTip').textContent='Waiting for the next call…';lvTick()}else lvState('Stopped listening.','end');
+}
+async function lvReviewSave(full){
+  const {data:{session}}=await sb.auth.getSession();
+  const r=await fetch(SUPABASE_URL+'/functions/v1/analyze-call',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,apikey:SUPABASE_KEY,'Content-Type':'application/json'},body:JSON.stringify({agent:me.agent_name||(session.user.email.split('@')[0]),carrier:$('lvCarrier').value,transcript:full})});
+  const d=await r.json().catch(()=>({}));if(!r.ok||!d.ok)throw new Error(d.error||('Request failed ('+r.status+')'));return d.id}
+async function lvOpen(id){selected=id;document.querySelector('#tabs button[data-t="calls"]').click();await load();const c=calls.find(x=>x.id===id);if(c){showDetail(c,true);render()}}
 function lvContext(){return lv.turns.slice(-24).map(t=>`${t.who==='a'?'Agent':'Carrier'}: ${t.text}`).join('\n')}
-function lvRenderTx(){const box=$('lvTx');box.innerHTML=lv.turns.length?lv.turns.map(t=>`<div class="msg ${t.who}"><small>${t.who==='a'?'You':'Driver'}</small></div>`).join(''):'<p class="small muted">Listening… the conversation will appear here about 10 seconds behind.</p>';
+function lvRenderTx(){const box=$('lvTx');box.innerHTML=lv.turns.length?lv.turns.map(t=>`<div class="msg ${t.who}"><small>${t.who==='a'?'You':'Driver'}</small></div>`).join(''):'<p class="small muted">When a call starts, the conversation appears here about 10 seconds behind.</p>';
   box.querySelectorAll('.msg').forEach((m,i)=>m.append(document.createTextNode(lv.turns[i].text)));box.scrollTop=box.scrollHeight}
 async function lvSend(seg){
   const fd=new FormData();if(seg.a)fd.append('agent',seg.a,'agent.wav');if(seg.c)fd.append('carrier',seg.c,'carrier.wav');
   fd.append('context',lvContext());fd.append('done',[...lv.done].join(','));fd.append('about',[$('lvCarrier').value,$('lvAbout').value].filter(Boolean).join(' — '));
-  lv.inflight++;
+  lv.inflight++;const callId=lv.callStart;
   try{const {data:{session}}=await sb.auth.getSession();
     const r=await fetch(SUPABASE_URL+'/functions/v1/live-assist',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,apikey:SUPABASE_KEY},body:fd});
     const d=await r.json().catch(()=>({}));
     if(!r.ok){$('lvMsg').style.color='var(--bad)';$('lvMsg').textContent=d.error||('Live coach error '+r.status);return}
-    $('lvMsg').style.color='';$('lvMsg').textContent=lv.running?'Listening…':'';
+    $('lvMsg').style.color='';$('lvMsg').textContent='';if(callId!==lv.callStart)return;
     if(d.agent)lv.turns.push({who:'a',text:d.agent});if(d.carrier)lv.turns.push({who:'c',text:d.carrier});
     if(d.objection)lv.objections.push(d.objection);
     if(+d.stage>=1&&+d.stage<=8){lv.done.add(+d.stage);lvRenderSteps()}
@@ -706,35 +766,30 @@ $('lvStart').onclick=async()=>{
   if(!disp.getAudioTracks().length){mic.getTracks().forEach(t=>t.stop());disp.getTracks().forEach(t=>t.stop());msg.style.color='var(--bad)';msg.textContent='No computer sound was shared, so the coach cannot hear the driver. Choose "Entire screen" and switch on "Also share system audio".';return}
   disp.getVideoTracks().forEach(t=>t.enabled=false);
   const ctx=new (window.AudioContext||window.webkitAudioContext)();
-  lv={running:true,mic,disp,ctx,buf:{a:[],c:[]},turns:[],done:new Set(),objections:[],inflight:0,started:Date.now()};
+  lv={running:true,mic,disp,ctx,buf:{a:[],c:[]},turns:[],done:new Set(),objections:[],inflight:0,inCall:false,ending:false,lastVoice:{a:0,c:0},cVoiced:[],lastSend:0,callStart:0};
   lvTap(ctx,mic,'a','lvMe');lvTap(ctx,new MediaStream(disp.getAudioTracks()),'c','lvDrv');
   disp.getAudioTracks()[0].onended=()=>{if(lv?.running)$('lvStop').click()};
-  lvRenderSteps();lvRenderTx();$('lvEnd').hidden=true;$('lvTip').textContent='Listening… the first suggestion comes about 10 seconds after people start talking.';
-  $('lvStart').hidden=true;$('lvStop').hidden=false;$('lvMeters').hidden=false;msg.textContent='Listening…';
-  lv.timer=setInterval(()=>{if(!lv?.running)return;const rate=lv.ctx.sampleRate;const A=lvWav(lv.buf.a,rate),C=lvWav(lv.buf.c,rate);lv.buf={a:[],c:[]};
-    const seg={a:A.rms>0.006?A.blob:null,c:C.rms>0.004?C.blob:null};
-    if(lv.tipAt)$('lvTipAge').textContent=`${Math.round((Date.now()-lv.tipAt)/1000)} s ago`;
-    if((seg.a||seg.c)&&lv.inflight<2)lvSend(seg)},10000);
+  lvRenderSteps();lvRenderTx();$('lvEnd').hidden=true;$('lvTip').textContent='Waiting for a call…';
+  $('lvStart').hidden=true;$('lvStop').hidden=false;$('lvMeters').hidden=false;msg.textContent='';
+  lv.timer=setInterval(lvTick,1000);lvTick();
 };
+$('lvEndNow').onclick=()=>lvCallEnd('manual');
 $('lvStop').onclick=async()=>{
-  if(!lv)return;lv.running=false;clearInterval(lv.timer);
+  if(!lv||!lv.running)return;const wasCall=lv.inCall;lv.running=false;clearInterval(lv.timer);
+  $('lvStart').hidden=false;$('lvStop').hidden=true;$('lvEndNow').hidden=true;$('lvMeters').hidden=true;
+  if(wasCall)await lvCallEnd('stop');
   lv.mic.getTracks().forEach(t=>t.stop());lv.disp.getTracks().forEach(t=>t.stop());try{lv.ctx.close()}catch{}
-  $('lvStart').hidden=false;$('lvStop').hidden=true;$('lvMeters').hidden=true;$('lvMsg').textContent='Call ended.';
-  const mins=Math.max(1,Math.round((Date.now()-lv.started)/60000)),missing=LV_STEPS.map((s,i)=>i+1).filter(i=>!lv.done.has(i)&&i!==8).map(i=>LV_STEPS[i-1][0]);
-  $('lvSummary').textContent=`About ${mins} min. Objections heard: ${lv.objections.length?[...new Set(lv.objections)].join(', '):'none'}. Steps not reached: ${missing.length?missing.join(', '):'none'}.`;
-  $('lvEnd').hidden=!lv.turns.length;$('lvReviewMsg').textContent='';
+  lvState('Stopped listening. Click Start to listen for calls again.','end');$('lvTip').textContent='Start listening to get live suggestions here.';
 };
 $('lvReview').onclick=async()=>{
-  const tx=lvContext.call(null);const full=lv.turns.map(t=>`${t.who==='a'?'Agent':'Carrier'}: ${t.text}`).join('\n');
+  const c=lv?.last;const full=(c?.turns||[]).map(t=>`${t.who==='a'?'Agent':'Carrier'}: ${t.text}`).join('\n');
   if(full.length<80){$('lvReviewMsg').textContent='The call is too short to review.';return}
-  const b=$('lvReview');b.disabled=true;b.textContent='Reviewing…';$('lvReviewMsg').style.color='';$('lvReviewMsg').textContent='This takes 20–60 seconds.';
-  try{const {data:{session}}=await sb.auth.getSession();
-    const r=await fetch(SUPABASE_URL+'/functions/v1/analyze-call',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,apikey:SUPABASE_KEY,'Content-Type':'application/json'},body:JSON.stringify({agent:me.role==='manager'?($('lvAgentName')?.value||me.agent_name||'Manager'):(me.agent_name||''),carrier:$('lvCarrier').value,transcript:full})});
-    const d=await r.json().catch(()=>({}));if(!r.ok||!d.ok)throw new Error(d.error||('Request failed ('+r.status+')'));
-    selected=d.id;document.querySelector('#tabs button[data-t="calls"]').click();await load();const c=calls.find(x=>x.id===d.id);if(c){showDetail(c,true);render()}
-  }catch(e){$('lvReviewMsg').style.color='var(--bad)';$('lvReviewMsg').textContent=e.message}
+  const b=$('lvReview');b.disabled=true;b.textContent='Reviewing…';$('lvReviewMsg').style.color='';$('lvReviewMsg').textContent='This takes a few seconds.';
+  try{const id=await lvReviewSave(full);$('lvEnd').hidden=true;lvOpen(id)}
+  catch(e){$('lvReviewMsg').style.color='var(--bad)';$('lvReviewMsg').textContent=e.message}
   finally{b.disabled=false;b.textContent='Get full review of this call'}
 };
+
 
 // ---- Profile picture ----
 let myInitial='?',myUid=null,myPicV=null;
