@@ -39,7 +39,7 @@ Deno.serve(async (req) => {
   const email = String(body.email ?? "").trim().toLowerCase();
   const password = String(body.password ?? "");
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "Enter a valid email." }, 400);
-  if (password.length < 8) return json({ error: "Password must be at least 8 characters." }, 400);
+  if (body.action !== "delete_login" && password.length < 8) return json({ error: "Password must be at least 8 characters." }, 400);
 
   try {
     const existing = await findUser(email);
@@ -58,6 +58,14 @@ Deno.serve(async (req) => {
       const { error } = await admin.auth.admin.updateUserById(existing.id, { password });
       if (error) throw new Error(error.message);
       return json({ ok: true, message: "Password updated." });
+    }
+    if (body.action === "delete_login") {
+      // decline a sign-up request: remove the request and the unapproved login
+      if (email === me) return json({ error: "You cannot delete your own login." }, 400);
+      const { data: member } = await admin.from("team_members").select("email").ilike("email", email).maybeSingle();
+      await admin.from("access_requests").delete().ilike("email", email);
+      if (existing && !member) { const { error } = await admin.auth.admin.deleteUser(existing.id); if (error) throw new Error(error.message); }
+      return json({ ok: true, message: "Request declined." });
     }
     return json({ error: "Unknown action" }, 400);
   } catch (e) {
